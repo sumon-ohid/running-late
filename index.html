@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Human Clock</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #f5f5f3; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #time {
+    position: fixed; left: 0; right: 0; bottom: 5vh; text-align: center;
+    font: 300 12px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+    letter-spacing: .35em; color: #a4a4a0; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="time"></div>
+<script>
+(() => {
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const layer = document.createElement('canvas');
+  const lctx = layer.getContext('2d');
+  const label = document.getElementById('time');
+
+  // ---- scene / camera (metres) ----
+  const R = 9;                       // radius of the running ring
+  const D = 24;                      // camera distance
+  const PITCH = 33 * Math.PI / 180;  // camera looks down at the floor
+  const sP = Math.sin(PITCH), cP = Math.cos(PITCH);
+  const CAM = [0, D * sP, -D * cP];
+  let W = 0, H = 0, DPR, F, CY;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    for (const c of [cv, layer]) { c.width = W * DPR; c.height = H * DPR; }
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    lctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    F = 0.41 * Math.min(W, H * 1.2) * D / R;
+    CY = H * 0.5;
+  }
+
+  // world (x right, y up, z away) -> screen [x, y, pxPerMetre]
+  function proj(x, y, z) {
+    const px = x - CAM[0], py = y - CAM[1], pz = z - CAM[2];
+    const cy = py * cP + pz * sP;
+    const cz = -py * sP + pz * cP;
+    const s = F / cz;
+    return [W / 2 + px * s, CY - cy * s, s];
+  }
+
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lerp3 = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const clamp = (x, m) => Math.max(-m, Math.min(m, x));
+  const smooth = x => { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); };
+  const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+  // rotate a body-space point [forward, up, side] about the vertical axis
+  const rotY = (p, a) => [p[0] * Math.cos(a) - p[2] * Math.sin(a), p[1], p[0] * Math.sin(a) + p[2] * Math.cos(a)];
+
+  // body space [forward, up, side] -> world, for someone standing at (x, z) facing (fx, fz)
+  function bodyToWorld(x, z, fx, fz) {
+    const sx = fz, sz = -fx; // body's right-hand side
+    return j => [x + j[0] * fx + j[2] * sx, j[1], z + j[0] * fz + j[2] * sz];
+  }
+
+  // ======================================================================
+  //  Runners: light stick figures, smeared by motion blur
+  // ======================================================================
+  function runPose(ph) {
+    const hipY = 0.94, L1 = 0.46, L2 = 0.46, U1 = 0.29, U2 = 0.27, lean = 0.2;
+    const legs = [], arms = [];
+    let minY = 9;
+    for (const sd of [1, -1]) {
+      const p = ph + (sd > 0 ? 0 : Math.PI);
+      const a = 0.72 * Math.sin(p);
+      const k = 0.25 + 1.35 * Math.max(0, Math.cos(p - 0.6));
+      const hip = [0, hipY, 0.1 * sd];
+      const knee = [L1 * Math.sin(a), hipY - L1 * Math.cos(a), hip[2]];
+      const foot = [knee[0] + L2 * Math.sin(a - k), knee[1] - L2 * Math.cos(a - k), hip[2]];
+      minY = Math.min(minY, foot[1]);
+      legs.push([hip, knee, foot]);
+
+      const u = -0.85 * Math.sin(p), e = 1.55;
+      const sh = [lean, hipY + 0.5, 0.19 * sd];
+      const el = [sh[0] + U1 * Math.sin(u), sh[1] - U1 * Math.cos(u), sh[2]];
+      const ha = [el[0] + U2 * Math.sin(u + e), el[1] - U2 * Math.cos(u + e), sh[2]];
+      arms.push([sh, el, ha]);
+    }
+    const dy = -minY + 0.06 * Math.max(0, Math.sin(2 * ph));
+    const lift = j => [j[0], j[1] + dy, j[2]];
+    return {
+      legs: legs.map(c => c.map(lift)),
+      arms: arms.map(c => c.map(lift)),
+      torso: [lift([0.02, hipY + 0.08, 0]), lift([lean * 0.92, hipY + 0.44, 0])],
+      head: lift([lean * 1.15 + 0.03, hipY + 0.7, 0]),
+    };
+  }
+
+  function drawRunnerFigure(g, x, z, fx, fz, P, alpha) {
+    const toW = bodyToWorld(x, z, fx, fz);
+    const T = j => { const w = toW(j); return proj(w[0], w[1], w[2]); };
+    const sc = proj(x, 0.9, z)[2];
+    g.globalAlpha = alpha;
+    g.strokeStyle = g.fillStyle = '#111';
+    g.lineCap = g.lineJoin = 'round';
+    const chains = (list, w) => {
+      g.beginPath();
+      for (const c of list) {
+        const a = T(c[0]); g.moveTo(a[0], a[1]);
+        for (let i = 1; i < c.length; i++) { const b = T(c[i]); g.lineTo(b[0], b[1]); }
+      }
+      g.lineWidth = w * sc; g.stroke();
+    };
+    chains(P.legs, 0.135);
+    chains(P.arms, 0.1);
+    chains([P.torso], 0.3);
+    const h = T(P.head);
+    g.beginPath(); g.arc(h[0], h[1], 0.118 * sc, 0, Math.PI * 2); g.fill();
+  }
+
+  const rand = (() => { let s = 7; return () => (s = (s * 16807) % 2147483647) / 2147483647; })();
+  const N = 12; // one runner per hour
+  const runners = Array.from({ length: N }, (_, i) => ({
+    off: (i / N) * Math.PI * 2 + (rand() - 0.5) * 0.06,
+    r: R + (rand() - 0.5) * 0.6,
+    ph: rand() * Math.PI * 2,
+    cad: 1.35 + rand() * 0.15,
+    wob: rand() * Math.PI * 2,
+  }));
+  const OMEGA = 4.3 / R;     // ~4.3 m/s around the ring, clockwise from above
+  const SAMPLES = 16, SPAN = 0.2;
+  const runnerAng = (rn, t) => rn.off + OMEGA * t;
+
+  function runnerAt(rn, t) {
+    const a = runnerAng(rn, t);
+    const r = rn.r + 0.15 * Math.sin(t * 0.7 + rn.wob);
+    return { x: r * Math.sin(a), z: r * Math.cos(a), fx: Math.cos(a), fz: -Math.sin(a), ph: rn.ph + t * rn.cad * Math.PI * 2 };
+  }
+
+  function drawRunners(list, t) {
+    if (!list.length) return;
+    lctx.clearRect(0, 0, W, H);
+    for (const rn of list) {
+      const z0 = runnerAt(rn, t).z;
+      const fog = 0.5 + 0.5 * (1 - (z0 + R) / (2 * R)); // far side fades into the white
+      for (let k = SAMPLES - 1; k >= 0; k--) {
+        const s = runnerAt(rn, t - (k / SAMPLES) * SPAN);
+        const a = (0.03 + 0.2 * Math.pow(1 - k / SAMPLES, 2.2)) * fog;
+        drawRunnerFigure(lctx, s.x, s.z, s.fx, s.fz, runPose(s.ph), a);
+      }
+    }
+    ctx.save();
+    ctx.filter = 'blur(2.8px)';
+    ctx.drawImage(layer, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  // ======================================================================
+  //  The man in the middle: a solid body built from tapered capsules
+  // ======================================================================
+  // The body is a set of named joints in body space [forward, up, side].
+  // Side keys: R = his right (side +1), L = his left (side -1).
+  const SIDES = [['R', 1, 0], ['L', -1, 1]];
+  const LEG = 0.424; // thigh and shin length
+
+  // p: { crouch (m the hips drop), hipF / feetF (m the hips / feet move forward),
+  //      sit (0..1), bend (torso lean, rad), shrug (m), headDown (0..1), tap (m) }
+  // c: { t, headRel, footRel[2], lift[2] }
+  function buildBody(p, c) {
+    const t = c.t;
+    const b = Math.sin(t * 1.9) * 0.012;                    // heavy breathing
+    const w = 0.022 * Math.sin(t * 0.45) * (1 - p.sit);     // slow shift of weight
+    const hipF = p.hipF;
+    const hipTwist = clamp((c.footRel[0] + c.footRel[1]) * 0.3, 0.5);
+    const J = {};
+
+    // legs and shoes; the knee is solved so thigh and shin keep their length
+    for (const [k, sd, i] of SIDES) {
+      const psi = clamp(c.footRel[i], 1.1), lift = c.lift[i];
+      const sw = 0.125, ff = p.feetF;
+      const hip = add3(rotY([hipF, 0.93 - p.crouch, 0.092 * sd], hipTwist), [0, 0, w]);
+      const ankle = rotY([ff - 0.01, 0.085 + lift, sw * sd], psi);
+      J['hip' + k] = hip;
+      J['ankle' + k] = ankle;
+      J['heel' + k] = rotY([ff - 0.05, 0.045 + lift, sw * sd], psi);
+      J['toe' + k] = rotY([ff + 0.17, 0.04 + lift * 0.6 + (sd > 0 ? p.tap : 0), (sw + 0.005) * sd], psi);
+      const d = [ankle[0] - hip[0], ankle[1] - hip[1], ankle[2] - hip[2]];
+      const len = Math.hypot(d[0], d[1], d[2]);
+      const u = d.map(v => v / len);
+      const fwd = rotY([1, 0, 0], psi);
+      const dot = fwd[0] * u[0] + fwd[1] * u[1] + fwd[2] * u[2];
+      let n = [fwd[0] - dot * u[0], fwd[1] - dot * u[1], fwd[2] - dot * u[2]];
+      const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+      n = n.map(v => v / nl);
+      const h = Math.sqrt(Math.max(0, LEG * LEG - (len / 2) ** 2));
+      J['knee' + k] = [hip[0] + d[0] / 2 + n[0] * h, hip[1] + d[1] / 2 + n[1] * h, hip[2] + d[2] / 2 + n[2] * h];
+    }
+
+    // torso frame: a = distance up the spine, f = forward of the spine
+    const Wp = [hipF, 0.99 - p.crouch, w];
+    const su = [Math.sin(p.bend), Math.cos(p.bend)], sf = [Math.cos(p.bend), -Math.sin(p.bend)];
+    const P = (a, f, s = 0) => [
+      Wp[0] + su[0] * a + sf[0] * f,
+      Wp[1] + su[1] * a + sf[1] * f + b * Math.min(1, a / 0.45),
+      w * (1 - Math.min(1, a)) + s,
+    ];
+    J.waist = P(0.03, 0); J.chest = P(0.3, 0.03);
+    for (const [k, sd] of SIDES) {
+      J['chestLo' + k] = P(0.11, 0.015, 0.05 * sd);
+      J['chestHi' + k] = P(0.35, 0.035, 0.125 * sd);
+      J['S' + k] = P(0.43 + p.shrug, 0.03, 0.17 * sd);
+    }
+    J.neck0 = P(0.46 + p.shrug * 0.3, 0.045);
+    J.neck1 = P(0.55 + p.shrug * 0.3, 0.06);
+    const hd = p.bend + 0.7 * p.headDown;
+    J.Hc = add3(J.neck1, [0.1 * Math.sin(hd) + 0.015, 0.085 * Math.cos(hd), 0]);
+    J.faceBase = add3(J.Hc, [0.01, -0.025, 0]);
+    J.face = add3(J.Hc, rotY([0.068 + 0.02 * p.headDown, -0.065 - 0.05 * p.headDown, 0], c.headRel));
+    J.cranium = add3(J.Hc, [-0.012 + 0.03 * p.headDown, 0.03 - 0.01 * p.headDown, 0]);
+
+    // coat, flaring a little to the hem; when he sits, its tail lies on the floor behind him
+    const hemF = hipF + 0.015 - 0.12 * p.sit, hemY = Math.max(0.05, 0.72 - p.crouch);
+    J.coatTop = [hipF, 1.0 - p.crouch, w];
+    J.coatHem = [hemF, hemY, w];
+    for (const [k, sd] of SIDES) {
+      J['coatTop' + k] = [hipF, 1.0 - p.crouch, 0.065 * sd + w];
+      J['coatHem' + k] = [hemF, hemY + 0.01, (0.115 + 0.04 * p.sit) * sd + w];
+    }
+    return J;
+  }
+
+  function partsFrom(J) {
+    const parts = [];
+    const cap = (kind, side, a, b, ra, rb) => parts.push({ kind, side, a, b, ra, rb });
+    for (const [k, sd] of SIDES) {
+      cap('leg', sd, J['hip' + k], J['knee' + k], 0.088, 0.062);
+      cap('leg', sd, J['knee' + k], J['ankle' + k], 0.06, 0.042);
+      cap('leg', sd, J['heel' + k], J['toe' + k], 0.045, 0.036);
+    }
+    cap('body', 0, J.coatTop, J.coatHem, 0.115, 0.11);
+    for (const [k] of SIDES) {
+      cap('body', 0, J['coatTop' + k], J['coatHem' + k], 0.09, 0.08);
+      cap('body', 0, J['chestLo' + k], J['chestHi' + k], 0.1, 0.1);
+    }
+    cap('body', 0, J.waist, J.chest, 0.13, 0.14);
+    cap('body', 0, J.SR, J.SL, 0.075, 0.075);
+    cap('body', 0, J.neck0, J.neck1, 0.056, 0.05);
+    cap('head', 0, J.faceBase, J.face, 0.068, 0.05);
+    cap('head', 0, J.Hc, J.cranium, 0.102, 0.098);
+    for (const [k, sd] of SIDES) {
+      cap('arm', sd, J['S' + k], J['el' + k], 0.062, 0.048);
+      cap('arm', sd, J['el' + k], J['wr' + k], 0.048, 0.036);
+      cap('arm', sd, J['wr' + k], J['tip' + k], 0.04, 0.03);
+    }
+    parts.sit = J.sit || 0;
+    return parts;
+  }
+
+  // ---- expressions ----
+  // Each scene sets the body (pose) and the arms, plus how much he watches the
+  // runners (look: 0 = not at all, 1 = follows them) and turns his body (turn).
+  // off(): an offset from a joint, with the side value pointing away from his middle.
+  const off = (base, d, sd) => [base[0] + d[0], base[1] + d[1], base[2] + d[2] * sd];
+  const hang = (J, k, sd) => ({
+    el: off(J['S' + k], [-0.01, -0.29, 0.06], sd),
+    wr: off(J['S' + k], [0.03, -0.54, 0.05], sd),
+    tip: off(J['S' + k], [0.04, -0.62, 0.04], sd),
+  });
+  const POSE_KEYS = ['crouch', 'hipF', 'feetF', 'sit', 'bend', 'shrug', 'headDown', 'tap'];
+  const pose = (o = {}) => ({ crouch: 0, hipF: 0, feetF: 0, sit: 0, bend: 0.03, shrug: 0, headDown: 0.05, tap: 0, ...o });
+
+  const SCENES = {
+    // hands clasped on his head
+    despair: {
+      dur: [8, 12], look: 1, turn: 1,
+      pose: () => pose({ bend: 0.04, shrug: 0.012 }),
+      arms: (J, k, sd) => ({
+        el: off(J['S' + k], [0.1, 0.14, 0.18], sd),
+        wr: off(J.Hc, [-0.015, 0.045, 0.13], sd),
+        tip: off(J.Hc, [-0.05, 0.1, 0.05], sd),
+      }),
+    },
+    // arms hanging, head down, defeated
+    slump: {
+      dur: [6, 9], look: 0.35, turn: 0.5,
+      pose: () => pose({ bend: 0.12, shrug: -0.03, headDown: 0.65 }),
+      arms: (J, k, sd) => hang(J, k, sd),
+    },
+    // face buried in his hands, shoulders shaking
+    faceInHands: {
+      dur: [6, 9], look: 0, turn: 0,
+      pose: t => pose({ bend: 0.3, headDown: 0.95, shrug: 0.035 + 0.014 * Math.sin(t * 8) * Math.max(0, Math.sin(t * 1.1)) }),
+      arms: (J, k, sd) => ({
+        el: off(J['S' + k], [0.2, -0.22, -0.02], sd),
+        wr: off(J.face, [0.02, -0.06, 0.07], sd),
+        tip: off(J.face, [0.035, 0.04, 0.035], sd),
+      }),
+    },
+    // looking at his wristwatch, tapping it
+    watch: {
+      dur: [6, 9], look: 0.12, turn: 0.3,
+      pose: () => pose({ bend: 0.08, headDown: 0.6 }),
+      arms: (J, k, sd, t) => {
+        const wrL = off(J.SL, [0.33, -0.14, -0.1], -1);
+        if (k === 'L') return { el: off(J.SL, [0.12, -0.22, 0.06], -1), wr: wrL, tip: off(J.SL, [0.4, -0.12, -0.14], -1) };
+        const wr = add3(wrL, [-0.03, 0.05 + 0.018 * Math.max(0, Math.sin(t * 6)), 0.07]);
+        return { el: off(J.SR, [0.08, -0.27, 0.06], 1), wr, tip: add3(wr, [0.05, -0.025, -0.045]) };
+      },
+    },
+    // arms folded, tapping his foot, impatient
+    crossed: {
+      dur: [7, 10], look: 1, turn: 1,
+      pose: t => pose({ shrug: 0.01, tap: 0.045 * Math.max(0, Math.sin(t * 9)) * smooth((Math.sin(t * 0.8) - 0.1) * 4) }),
+      arms: (J, k, sd) => ({
+        el: off(J['S' + k], [0.07, -0.26, 0.05], sd),
+        wr: off(J['S' + k], [0.21, -0.22, -0.13], sd),
+        tip: off(J['S' + k], [0.17, -0.17, -0.25], sd),
+      }),
+    },
+    // reaching out toward the runner he is watching
+    reach: {
+      dur: [6, 9], look: 1, turn: 1,
+      pose: () => pose({ bend: 0.12, headDown: -0.1 }),
+      arms: (J, k, sd, t, c) => {
+        if (k === 'L') return hang(J, k, sd);
+        // arm raised toward where he is looking, rising and falling as if calling out
+        const e = 0.9 + 0.1 * Math.sin(t * 1.4), lift = 0.1 * Math.sin(t * 1.4);
+        const r = c.headRel + 0.35;
+        return {
+          el: add3(J.SR, rotY([0.22 * e, 0.08 + lift * 0.4, 0.12], r)),
+          wr: add3(J.SR, rotY([0.44 * e, 0.24 + lift, 0.2], r)),
+          tip: add3(J.SR, rotY([0.53 * e, 0.3 + lift, 0.22], r)),
+        };
+      },
+    },
+    // "why?": shoulders up, palms up
+    shrug: {
+      dur: [5, 8], look: 0.7, turn: 0.8,
+      pose: t => { const q = Math.pow(Math.max(0, Math.sin(t * 2.1)), 2); return pose({ shrug: 0.05 * q, headDown: -0.15 * q }); },
+      arms: (J, k, sd, t) => {
+        const q = Math.pow(Math.max(0, Math.sin(t * 2.1)), 2);
+        return {
+          el: off(J['S' + k], [0, -0.27, 0.06], sd),
+          wr: off(J['S' + k], [0.24, -0.29 + 0.04 * q, 0.2], sd),
+          tip: off(J['S' + k], [0.32, -0.27 + 0.05 * q, 0.27], sd),
+        };
+      },
+    },
+    // sitting on the floor hugging his knees; head resting on them, now and then
+    // lifting it to watch the runners go round
+    sit: {
+      dur: [11, 16], look: 0.6, turn: 1, blend: 2.6, sideways: true,
+      pose: t => {
+        const down = smooth(0.5 + 0.8 * Math.sin(t * 0.45)); // 1 = head resting on his knees
+        return pose({ crouch: 0.8, hipF: -0.15, feetF: 0.36, sit: 1, bend: 0.2 + 0.25 * down, headDown: 0.1 + 0.8 * down });
+      },
+      arms: (J, k, sd) => ({
+        el: off(J['knee' + k], [0.1, -0.02, 0.17], sd),
+        wr: off(J['knee' + k], [0.13, -0.11, -0.09], sd),
+        tip: off(J['knee' + k], [0.11, -0.14, -0.14], sd),
+      }),
+    },
+    // hands in his coat pockets, waiting
+    pockets: {
+      dur: [6, 9], look: 0.8, turn: 1,
+      pose: () => pose({ bend: 0.05, shrug: 0.02, headDown: 0.3 }),
+      arms: (J, k, sd) => ({
+        el: off(J['S' + k], [-0.04, -0.27, 0.085], sd),
+        wr: off(J['S' + k], [0.04, -0.49, 0.05], sd),
+        tip: off(J['S' + k], [0.07, -0.55, 0.035], sd),
+      }),
+    },
+  };
+
+  // Blend from scene A to scene B (u = 0..1). The body settings are blended first and the
+  // body rebuilt from them, so the legs stay the right length while he sits down or
+  // stands up; then each scene's arms are placed on that body and blended.
+  function manJoints(A, B, u, c) {
+    const pA = A.pose(c.t), pB = B.pose(c.t), p = {};
+    for (const key of POSE_KEYS) p[key] = lerp(pA[key], pB[key], u);
+    const J = buildBody(p, c);
+    J.sit = p.sit;
+    for (const [k, sd] of SIDES) {
+      const b = B.arms(J, k, sd, c.t, c);
+      const a = u < 1 ? A.arms(J, k, sd, c.t, c) : b;
+      J['el' + k] = lerp3(a.el, b.el, u);
+      J['wr' + k] = lerp3(a.wr, b.wr, u);
+      J['tip' + k] = lerp3(a.tip, b.tip, u);
+    }
+    return J;
+  }
+
+  function fillCapsule(g, A, B, ra, rb) {
+    const dx = B[0] - A[0], dy = B[1] - A[1], L = Math.hypot(dx, dy);
+    g.beginPath(); g.arc(A[0], A[1], ra, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.arc(B[0], B[1], rb, 0, Math.PI * 2); g.fill();
+    if (L < 1e-3) return;
+    const nx = -dy / L, ny = dx / L;
+    g.beginPath();
+    g.moveTo(A[0] + nx * ra, A[1] + ny * ra);
+    g.lineTo(B[0] + nx * rb, B[1] + ny * rb);
+    g.lineTo(B[0] - nx * rb, B[1] - ny * rb);
+    g.lineTo(A[0] - nx * ra, A[1] - ny * ra);
+    g.closePath(); g.fill();
+  }
+
+  // far-side limbs are a touch lighter, near-side a touch darker: gives the silhouette depth
+  const MAN_COLORS = { far: '#2e2e2d', leg: '#1d1d1c', body: '#181817', head: '#151514', nearArm: '#0f0f0f' };
+
+  function renderMan(g, T, parts, nearSign, flat) {
+    // standing, his coat covers his legs; sitting with knees up, the near leg is in front of him
+    const order = parts.sit > 0.5 ? [
+      ['leg', -nearSign, 'far'], ['arm', -nearSign, 'far'],
+      ['body', 0, 'body'], ['head', 0, 'head'], ['leg', nearSign, 'nearArm'], ['arm', nearSign, 'nearArm'],
+    ] : [
+      ['leg', -nearSign, 'far'], ['leg', nearSign, 'leg'], ['arm', -nearSign, 'far'],
+      ['body', 0, 'body'], ['head', 0, 'head'], ['arm', nearSign, 'nearArm'],
+    ];
+    for (const [kind, side, col] of order) {
+      g.fillStyle = flat ? '#000' : MAN_COLORS[col];
+      for (const p of parts) {
+        if (p.kind !== kind || p.side !== side) continue;
+        const A = T(p.a), B = T(p.b);
+        fillCapsule(g, A, B, p.ra * A[2], p.rb * B[2]);
+      }
+    }
+  }
+
+  function drawMan(fx, fz, parts) {
+    const toW = bodyToWorld(0, 0, fx, fz);
+    const T = j => { const w = toW(j); return proj(w[0], w[1], w[2]); };
+    // soft contact shadow where he stands
+    const c = proj(0, 0, 0), r = 0.42 * c[2];
+    const g = ctx.createRadialGradient(c[0], c[1], 0, c[0], c[1], r);
+    g.addColorStop(0, 'rgba(0,0,0,0.28)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.save();
+    ctx.fillStyle = g;
+    ctx.translate(c[0], c[1]); ctx.scale(1, sP); ctx.translate(-c[0], -c[1]);
+    ctx.beginPath(); ctx.arc(c[0], c[1], r, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    ctx.globalAlpha = 1;
+    renderMan(ctx, T, parts, fx >= 0 ? 1 : -1, false);
+  }
+
+  // his shadow from a low light, falling along clock angle `ang`
+  // The tip of the shadow always lands at `len`, whatever his pose: when he squats,
+  // the light is effectively lower, so the hand keeps its length.
+  function drawCastShadow(fx, fz, parts, ang, len, alpha) {
+    const dx = Math.sin(ang), dz = Math.cos(ang);
+    let top = 0.5;
+    for (const p of parts) top = Math.max(top, p.a[1] + p.ra, p.b[1] + p.rb);
+    const k = len / top; // shadow length per metre of height
+    const toW = bodyToWorld(0, 0, fx, fz);
+    const T = j => { const w = toW(j); return proj(w[0] + dx * w[1] * k, 0, w[2] + dz * w[1] * k); };
+
+    lctx.clearRect(0, 0, W, H);
+    lctx.globalAlpha = 1;
+    renderMan(lctx, T, parts, 1, true);
+
+    // shadows soften and fade toward the head
+    const a = proj(0, 0, 0), b = proj(dx * len * 1.06, 0, dz * len * 1.06);
+    const g = lctx.createLinearGradient(a[0], a[1], b[0], b[1]);
+    g.addColorStop(0, 'rgba(0,0,0,1)');
+    g.addColorStop(1, 'rgba(0,0,0,0.4)');
+    lctx.globalCompositeOperation = 'destination-in';
+    lctx.fillStyle = g; lctx.fillRect(0, 0, W, H);
+    lctx.globalCompositeOperation = 'source-over';
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.filter = 'blur(1.6px)';
+    ctx.drawImage(layer, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  // ---- where he looks, how he turns ----
+  // His head follows one runner as it passes in front of him, then snaps back to the
+  // next one coming round. His body follows his head more slowly, and his feet step
+  // to keep up instead of sliding round.
+  const HOME = Math.PI, LIM = 1.85, NECK = 0.85, BLEND = 1.4;
+  const man = {
+    head: HOME, yaw: HOME, aim: null, target: -1, prevT: null, feet: [HOME, HOME], step: null,
+    scene: 'despair', prevScene: null, sceneT0: 0, sceneDur: 10,
+  };
+  let skipScene = false;
+  addEventListener('click', () => { skipScene = true; });
+  addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'ArrowRight') skipScene = true; });
+
+  // go to the named expression, or a different one at random
+  function nextScene(t, name) {
+    const keys = Object.keys(SCENES).filter(k => k !== man.scene);
+    man.prevScene = man.scene;
+    man.scene = SCENES[name] ? name : keys[Math.floor(Math.random() * keys.length)];
+    // some poses read best side-on to the viewer: face 3 or 9 o'clock, whichever is nearer
+    man.aim = null;
+    if (SCENES[man.scene].sideways) {
+      man.aim = Math.abs(wrap(Math.PI / 2 - man.yaw)) < Math.abs(wrap(-Math.PI / 2 - man.yaw)) ? Math.PI / 2 : -Math.PI / 2;
+    }
+    const [a, b] = SCENES[man.scene].dur;
+    man.sceneT0 = t;
+    man.sceneDur = a + Math.random() * (b - a);
+  }
+
+  // index.html#sit (or any scene name) starts with that expression; changing the
+  // #name while the page is open switches to it
+  const hashScene = () => decodeURIComponent(location.hash.slice(1));
+  if (SCENES[hashScene()]) {
+    man.scene = hashScene();
+    if (SCENES[man.scene].sideways) man.aim = man.yaw = man.head = man.feet[0] = man.feet[1] = Math.PI / 2;
+  }
+  let wantScene = null;
+  addEventListener('hashchange', () => { if (SCENES[hashScene()]) wantScene = hashScene(); });
+
+  function updateMan(t) {
+    if (man.prevT === null) man.sceneT0 = t;
+    const dt = man.prevT === null ? 0 : Math.min(0.1, t - man.prevT);
+    man.prevT = t;
+
+    if (wantScene) { nextScene(t, wantScene); wantScene = null; skipScene = false; }
+    if (skipScene || t - man.sceneT0 > man.sceneDur) { skipScene = false; nextScene(t); }
+    const B = SCENES[man.scene], A = man.prevScene ? SCENES[man.prevScene] : B;
+    const blendT = Math.max(A.blend || BLEND, B.blend || BLEND);
+    const u = man.prevScene ? smooth((t - man.sceneT0) / blendT) : 1;
+    const look = lerp(A.look, B.look, u), turn = lerp(A.turn, B.turn, u);
+
+    const rel = rn => wrap(runnerAng(rn, t) - HOME);
+    if (man.target < 0 || rel(runners[man.target]) > LIM) {
+      let best = 0, bestV = Infinity;
+      runners.forEach((rn, i) => {
+        const r = rel(rn);
+        if (r > -LIM && r < -0.3) {
+          const v = Math.abs(r + LIM * 0.7) + rand() * 0.4;
+          if (v < bestV) { bestV = v; best = i; }
+        }
+      });
+      man.target = best;
+    }
+    // how much he watches the runners depends on the expression
+    const want = wrap(man.yaw + look * wrap(runnerAng(runners[man.target], t) - man.yaw));
+    let d = wrap(want - man.head);
+    man.head = wrap(man.head + clamp(d * (1 - Math.exp(-dt * 7)), 2.4 * dt));
+    // the body follows the head, or turns to a set direction for side-on poses
+    d = wrap((man.aim ?? man.head) - man.yaw);
+    man.yaw = wrap(man.yaw + turn * clamp(d * (1 - Math.exp(-dt * 2.2)), 1.4 * dt));
+    const neck = wrap(man.head - man.yaw);
+    if (Math.abs(neck) > NECK) {
+      // a turning body follows the head; a still or set one (crying, sitting) holds the head back
+      if (turn > 0.5 && man.aim == null) man.yaw = wrap(man.head - Math.sign(neck) * NECK);
+      else man.head = wrap(man.yaw + Math.sign(neck) * NECK);
+    }
+
+    if (!man.step) {
+      const avg = Math.atan2(Math.sin(man.feet[0]) + Math.sin(man.feet[1]), Math.cos(man.feet[0]) + Math.cos(man.feet[1]));
+      const d2 = wrap(man.yaw - avg);
+      if (Math.abs(d2) > 0.3) {
+        const dir = Math.sign(d2);
+        man.step = { t0: t, from: man.feet.slice(), to: wrap(man.yaw + dir * 0.3), first: dir > 0 ? 0 : 1, dur: 0.62 };
+      }
+    }
+    const lift = [0, 0];
+    if (man.step) {
+      const s = man.step, p = (t - s.t0) / s.dur;
+      for (let i = 0; i < 2; i++) {
+        const q = Math.max(0, Math.min(1, (p - (i === s.first ? 0 : 0.45)) / 0.55));
+        man.feet[i] = wrap(s.from[i] + wrap(s.to - s.from[i]) * smooth(q));
+        lift[i] = 0.06 * Math.sin(Math.PI * q);
+      }
+      if (p >= 1) man.step = null;
+    }
+    const c = { t, headRel: wrap(man.head - man.yaw), footRel: [wrap(man.feet[0] - man.yaw), wrap(man.feet[1] - man.yaw)], lift };
+    return partsFrom(manJoints(A, B, u, c));
+  }
+
+  // ---- floor ----
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#e6e6e3');
+    g.addColorStop(0.35, '#f7f7f5');
+    g.addColorStop(1, '#fbfbfa');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawTicks() {
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const rr = R - 1.1;
+      const p = proj(rr * Math.sin(a), 0, rr * Math.cos(a));
+      const big = i % 3 === 0;
+      const r = (big ? 0.09 : 0.055) * p[2];
+      ctx.fillStyle = `rgba(0,0,0,${big ? 0.2 : 0.13})`;
+      ctx.beginPath(); ctx.ellipse(p[0], p[1], r, r * sP, 0, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // ---- hand lengths ----
+  // The floor is seen at an angle, so a shadow pointing away from the viewer looks
+  // shorter on screen than one pointing sideways or toward the viewer. The minute
+  // shadow must always look clearly longer than the hour shadow, so the hour shadow
+  // is shortened whenever it would look too long next to the minute shadow.
+  const MIN_LEN = R * 0.82, HOUR_LEN = R * 0.5, HOUR_MIN_LEN = R * 0.2, RATIO = 1.6;
+
+  function screenLen(ang, len) {
+    const a = proj(0, 0, 0), b = proj(Math.sin(ang) * len, 0, Math.cos(ang) * len);
+    return Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+
+  function shadowLengths(hr, min) {
+    const mAng = (min / 60) * Math.PI * 2, hAng = (hr / 12) * Math.PI * 2;
+    const maxHourPx = screenLen(mAng, MIN_LEN) / RATIO;
+    let hLen = HOUR_LEN;
+    if (screenLen(hAng, hLen) > maxHourPx) {
+      let lo = 0, hi = hLen;
+      for (let i = 0; i < 20; i++) {
+        const mid = (lo + hi) / 2;
+        if (screenLen(hAng, mid) > maxHourPx) hi = mid; else lo = mid;
+      }
+      hLen = Math.max(HOUR_MIN_LEN, lo);
+    }
+    return { mAng, mLen: MIN_LEN, hAng, hLen };
+  }
+
+  // ---- loop ----
+  const pad = n => String(n).padStart(2, '0');
+  let lastLabel = '';
+
+  function frame(ms) {
+    requestAnimationFrame(frame);
+    if (innerWidth !== W || innerHeight !== H) resize();
+    if (!W || !H) return;
+    const t = ms / 1000;
+    const now = new Date();
+    const sec = now.getSeconds() + now.getMilliseconds() / 1000;
+    const min = now.getMinutes() + sec / 60;
+    const hr = (now.getHours() % 12) + min / 60;
+
+    const txt = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    if (txt !== lastLabel) { label.textContent = txt; lastLabel = txt; }
+
+    const parts = updateMan(t);
+    const fx = Math.sin(man.yaw), fz = Math.cos(man.yaw);
+
+    drawBackground();
+    drawTicks();
+    // two floodlights, two shadows: short and dark = hour, long and pale = minute
+    const hands = shadowLengths(hr, min);
+    drawCastShadow(fx, fz, parts, hands.mAng, hands.mLen, 0.2);
+    drawCastShadow(fx, fz, parts, hands.hAng, hands.hLen, 0.4);
+
+    const back = [], front = [];
+    for (const rn of runners) (runnerAt(rn, t).z > 0 ? back : front).push(rn);
+    drawRunners(back, t);
+    drawMan(fx, fz, parts);
+    drawRunners(front, t);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
